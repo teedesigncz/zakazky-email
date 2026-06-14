@@ -3,6 +3,7 @@ require_once __DIR__ . '/includes/session.php';
 require_once __DIR__ . '/includes/db.php';
 require_once __DIR__ . '/includes/gmail.php';
 require_once __DIR__ . '/includes/parser_shopify.php';
+require_once __DIR__ . '/includes/parser_etsy.php';
 
 require_login();
 
@@ -84,10 +85,10 @@ $pdo = db();
 $reparse = isset($_GET['reparse']);
 
 if ($reparse) {
-    echo "Režim: přeparsování existujících emailů (shopify)\n\n";
+    echo "Režim: přeparsování existujících emailů (všechny platformy)\n\n";
     $rows = $pdo->query("
         SELECT gmail_message_id FROM email_imports
-        WHERE source_platform = 'shopify' OR parsing_status IN ('imported', 'parse_error')
+        WHERE source_platform IN ('shopify', 'etsy') OR parsing_status IN ('imported', 'parse_error')
     ")->fetchAll(PDO::FETCH_COLUMN);
     $toFetch  = array_intersect($allMessageIds, $rows);
     $newCount = count($toFetch);
@@ -163,14 +164,18 @@ foreach ($toFetch as $messageId) {
             if (ShopifyParser::detect($subject, $from)) {
                 $platform = 'shopify';
                 $parsed   = ShopifyParser::parse($subject, $html, $text);
+            } elseif (EtsyParser::detect($subject, $from)) {
+                $platform = 'etsy';
+                $parsed   = EtsyParser::parse($subject, $html, $text);
+            }
 
+            if (isset($parsed)) {
                 $parsedData    = json_encode($parsed, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
                 $parsingStatus = 'parsed';
                 $orderNumber   = $parsed['order_number'];
                 $customerName  = $parsed['customer_name'];
                 $customerEmail = $parsed['customer_email'];
             }
-            // Etsy parser sem přibude ve fázi 3
         } catch (Exception $e) {
             $parsingStatus = 'parse_error';
             $parsingError  = $e->getMessage();

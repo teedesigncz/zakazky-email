@@ -64,7 +64,7 @@ echo date('Y-m-d H:i:s') . "\n\n";
 $emailDb = db();
 $emails  = $emailDb->query("
     SELECT * FROM email_imports
-    WHERE source_platform = 'shopify'
+    WHERE source_platform IN ('shopify', 'etsy')
       AND parsing_status = 'parsed'
       AND imported_to_system_at IS NULL
     ORDER BY email_received_at ASC
@@ -79,14 +79,19 @@ if (empty($emails)) {
 
 // ── Zkontroluj existující source_order_id v hlavní DB ──────────
 
-$existingStmt = db_main()->query("SELECT source_order_id FROM orders WHERE source = 'shopify'");
-$existingOrders = array_flip($existingStmt->fetchAll(PDO::FETCH_COLUMN));
+$existingRows = db_main()->query("
+    SELECT source, source_order_id FROM orders WHERE source IN ('shopify', 'etsy')
+")->fetchAll();
+$existingOrders = [];
+foreach ($existingRows as $row) {
+    $existingOrders[$row['source'] . ':' . $row['source_order_id']] = true;
+}
 
 // ── Připrav SQL ─────────────────────────────────────────────────
 
 $insertOrder = db_main()->prepare("
     INSERT INTO orders (order_number, source, source_order_id, order_date, customer_name, customer_email)
-    VALUES (:order_number, 'shopify', :source_order_id, :order_date, :customer_name, :customer_email)
+    VALUES (:order_number, :source, :source_order_id, :order_date, :customer_name, :customer_email)
 ");
 
 $insertItem = db_main()->prepare("
@@ -107,11 +112,18 @@ $errors   = 0;
 foreach ($emails as $email) {
     $parsed      = json_decode($email['parsed_data_json'], true) ?? [];
     $orderNumber = $email['order_number'] ?? null;
+    $platform    = $email['source_platform'];
 
-    echo "Email ID {$email['id']} – Shopify #{$orderNumber} ... ";
+    echo "Email ID {$email['id']} – " . ucfirst($platform) . " #{$orderNumber} ... ";
 
-    // Deduplikace
-    if (isset($existingOrders[$orderNumber])) {
+    if (!$orderNumber) {
+        echo "PŘESKOČENO (chybí číslo objednávky)\n";
+        $skipped++;
+        continue;
+    }
+
+    // Deduplikace per platform
+    if (isset($existingOrders[$platform . ':' . $orderNumber])) {
         echo "PŘESKOČENO (already exists in system)\n";
         $skipped++;
         continue;
@@ -134,10 +146,11 @@ foreach ($emails as $email) {
         // Vlož zakázku
         $insertOrder->execute([
             ':order_number'    => $newOrderNumber,
+            ':source'          => $platform,
             ':source_order_id' => $orderNumber,
             ':order_date'      => $email['email_received_at'],
             ':customer_name'   => $email['customer_name'] ?: null,
-            ':customer_email'  => null, // email zákazníka z emailu není spolehlivý
+            ':customer_email'  => null,
         ]);
         $orderId = (int)db_main()->lastInsertId();
 
@@ -159,7 +172,7 @@ foreach ($emails as $email) {
 
         // Označ email jako importovaný
         $markImported->execute([':order_id' => $orderId, ':id' => $email['id']]);
-        $existingOrders[$orderNumber] = true;
+        $existingOrders[$platform . ':' . $orderNumber] = true;
 
         echo "OK → zakázka $newOrderNumber (ID $orderId), " . count(array_values($items)) . " položek\n";
         $imported++;

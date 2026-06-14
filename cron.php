@@ -8,6 +8,7 @@ require_once __DIR__ . '/config/database-main.php';
 require_once __DIR__ . '/includes/db.php';
 require_once __DIR__ . '/includes/gmail.php';
 require_once __DIR__ . '/includes/parser_shopify.php';
+require_once __DIR__ . '/includes/parser_etsy.php';
 
 // Ověření klíče — funguje z CLI i z HTTP
 if (php_sapi_name() === 'cli') {
@@ -114,8 +115,14 @@ try {
 
             try {
                 if (ShopifyParser::detect($subject, $from)) {
-                    $platform      = 'shopify';
-                    $parsed        = ShopifyParser::parse($subject, $html, $text);
+                    $platform = 'shopify';
+                    $parsed   = ShopifyParser::parse($subject, $html, $text);
+                } elseif (EtsyParser::detect($subject, $from)) {
+                    $platform = 'etsy';
+                    $parsed   = EtsyParser::parse($subject, $html, $text);
+                }
+
+                if (isset($parsed)) {
                     $parsedData    = json_encode($parsed, JSON_UNESCAPED_UNICODE);
                     $parsingStatus = 'parsed';
                     $orderNumber   = $parsed['order_number'];
@@ -198,25 +205,36 @@ try {
     $pdo    = db();
     $emails = $pdo->query("
         SELECT * FROM email_imports
-        WHERE source_platform = 'shopify' AND parsing_status = 'parsed' AND imported_to_system_at IS NULL
+        WHERE source_platform IN ('shopify', 'etsy') AND parsing_status = 'parsed' AND imported_to_system_at IS NULL
         ORDER BY email_received_at ASC
     ")->fetchAll();
 
     $log[] = "Ke zpracování: " . count($emails) . " emailů";
 
-    $existing = array_flip(db_main()->query("SELECT source_order_id FROM orders WHERE source = 'shopify'")->fetchAll(PDO::FETCH_COLUMN));
+    $existingRows = db_main()->query("SELECT source, source_order_id FROM orders WHERE source IN ('shopify', 'etsy')")->fetchAll();
+    $existing = [];
+    foreach ($existingRows as $row) {
+        $existing[$row['source'] . ':' . $row['source_order_id']] = true;
+    }
 
-    $insertOrder = db_main()->prepare("INSERT INTO orders (order_number, source, source_order_id, order_date, customer_name, customer_email) VALUES (:order_number, 'shopify', :source_order_id, :order_date, :customer_name, :customer_email)");
+    $insertOrder = db_main()->prepare("INSERT INTO orders (order_number, source, source_order_id, order_date, customer_name, customer_email) VALUES (:order_number, :source, :source_order_id, :order_date, :customer_name, :customer_email)");
     $insertItem  = db_main()->prepare("INSERT INTO order_items (order_id, product_type, design_name, quantity, color, size, raw_variant, status) VALUES (:order_id, :product_type, :design_name, :quantity, :color, :size, :raw_variant, 'nova')");
     $markDone    = $pdo->prepare("UPDATE email_imports SET system_order_id = :oid, imported_to_system_at = NOW() WHERE id = :id");
 
     $imported = 0;
     foreach ($emails as $email) {
-        $parsed = json_decode($email['parsed_data_json'], true) ?? [];
+        $parsed      = json_decode($email['parsed_data_json'], true) ?? [];
         $orderNumber = $email['order_number'];
+        $platform    = $email['source_platform'];
+        $key         = $platform . ':' . $orderNumber;
 
-        if (isset($existing[$orderNumber])) {
-            $log[] = "  ~ #{$orderNumber} přeskočeno (existuje)";
+        if (!$orderNumber) {
+            $log[] = "  ~ email ID {$email['id']} přeskočeno (chybí číslo objednávky)";
+            continue;
+        }
+
+        if (isset($existing[$key])) {
+            $log[] = "  ~ [{$platform}] #{$orderNumber} přeskočeno (existuje)";
             continue;
         }
 
@@ -229,15 +247,15 @@ try {
         try {
             db_main()->beginTransaction();
             $newNum = generate_order_number();
-            $insertOrder->execute([':order_number' => $newNum, ':source_order_id' => $orderNumber, ':order_date' => $email['email_received_at'], ':customer_name' => $email['customer_name'], ':customer_email' => null]);
+            $insertOrder->execute([':order_number' => $newNum, ':source' => $platform, ':source_order_id' => $orderNumber, ':order_date' => $email['email_received_at'], ':customer_name' => $email['customer_name'], ':customer_email' => null]);
             $orderId = (int)db_main()->lastInsertId();
             foreach ($items as $item) {
                 $insertItem->execute([':order_id' => $orderId, ':product_type' => detect_product_type($item['product_name'] ?? ''), ':design_name' => $item['product_name'] ?? '', ':quantity' => (int)($item['quantity'] ?? 1), ':color' => $item['color'] ?? null, ':size' => $item['size'] ?? null, ':raw_variant' => mb_substr($item['raw_name'] ?? '', 0, 500)]);
             }
             db_main()->commit();
             $markDone->execute([':oid' => $orderId, ':id' => $email['id']]);
-            $existing[$orderNumber] = true;
-            $log[] = "  + #{$orderNumber} → zakázka $newNum";
+            $existing[$key] = true;
+            $log[] = "  + [{$platform}] #{$orderNumber} → zakázka $newNum";
             $imported++;
         } catch (Exception $e) {
             db_main()->rollBack();
