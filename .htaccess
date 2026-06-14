@@ -1,0 +1,12 @@
+Options -Indexes
+DirectoryIndex index.php
+
+# Chraň .json soubory přímo v rootu (token mimo storage, atd.)
+<FilesMatch "\.json$">
+    Require all denied
+</FilesMatch>
+
+<IfModule mod_headers.c>
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set X-Frame-Options "DENY"
+</IfModule>

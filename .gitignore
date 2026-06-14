@@ -1,0 +1,8 @@
+config/credentials.json
+config/database.php
+config/database-main.php
+storage/token.json
+storage/*.json
+credentials.json
+desktop.ini
+*/desktop.ini
